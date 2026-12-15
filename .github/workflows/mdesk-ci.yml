@@ -1,0 +1,80 @@
+name: Test and build mdesk-server
+
+on:
+  push:
+    branches: [feature/native-tcp-registration]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mdesk-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: "1.100.1"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      DATABASE_URL: sqlite://./db_v2.sqlite3
+      SODIUM_USE_PKG_CONFIG: "1"
+      ARCHIVE: mdesk-server-linux-${{ matrix.arch }}.tar.gz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config \
+            protobuf-compiler libsodium-dev libsqlite3-dev libssl-dev libx11-dev libwayland-dev libxkbcommon-dev
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc -Vv
+          test -s db_v2.sqlite3
+
+      - name: Run server tests
+        run: cargo test --locked -p hbbs
+
+      - name: Compile server binaries
+        run: cargo build --locked --release -p hbbs --bin hbbs --bin hbbr
+
+      - name: Package executable files and checksums
+        shell: bash
+        run: |
+          mkdir package dist
+          install -m 755 target/release/{hbbs,hbbr} package/
+          cp LICENSE package/
+          printf '%s/tree/%s\n' "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA" > package/SOURCE.txt
+          (
+            cd package
+            ./hbbs --version
+            ./hbbr --version
+            readelf -d hbbs hbbr | grep -E 'File:|NEEDED' > DEPENDENCIES.txt
+            sha256sum hbbs hbbr > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+          tar -czf "dist/$ARCHIVE" -C package .
+          cd dist
+          sha256sum "$ARCHIVE" | tee "$ARCHIVE.sha256" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mdesk-server-linux-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0

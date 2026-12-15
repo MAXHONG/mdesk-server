@@ -1,3 +1,5 @@
+mod tcp_registration;
+
 use crate::common::*;
 use crate::peer::*;
 use hbb_common::{
@@ -16,7 +18,7 @@ use hbb_common::{
         register_pk_response::Result::{TOO_FREQUENT, UUID_MISMATCH},
         *,
     },
-    tcp::FramedStream,
+    tcp::{Encrypt, FramedStream},
     timeout,
     tokio::{
         self,
@@ -51,7 +53,7 @@ const REG_TIMEOUT: i64 = 30_000;
 type TcpStreamSink = SplitSink<Framed<TcpStream, BytesCodec>, Bytes>;
 type WsSink = SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, tungstenite::Message>;
 enum Sink {
-    TcpStream(TcpStreamSink),
+    TcpStream(TcpStreamSink, Option<Encrypt>),
     Ws(WsSink),
 }
 type Sender = mpsc::UnboundedSender<Data>;
@@ -147,6 +149,7 @@ struct Inner {
     mask: Option<Ipv4Network>,
     local_ip: String,
     sk: Option<sign::SecretKey>,
+    tcp_registration: bool,
 }
 
 #[derive(Clone)]
@@ -182,6 +185,14 @@ impl RendezvousServer {
         rmem: usize,
     ) -> ResultType<()> {
         let (key, sk) = Self::get_server_sk(key)?;
+        let tcp_registration = get_arg("TCP_REGISTRATION").eq_ignore_ascii_case("Y");
+        if tcp_registration && (sk.is_none() || key.is_empty()) {
+            bail!("TCP_REGISTRATION requires a signing key and key enforcement");
+        }
+        if tcp_registration {
+            sodiumoxide::init().map_err(|_| hbb_common::anyhow::anyhow!("sodium init failed"))?;
+            log::info!("Native TCP registration enabled for enrolled devices");
+        }
         let nat_port = port - 1;
         let ws_port = port + 2;
         let pm = PeerMap::new().await?;
@@ -217,6 +228,7 @@ impl RendezvousServer {
                 version,
                 software_url,
                 sk,
+                tcp_registration,
                 mask,
                 local_ip,
             }),
@@ -516,6 +528,12 @@ impl RendezvousServer {
                     }
                     if changed {
                         self.pm.update_pk(id, peer, addr, rk.uuid, rk.pk, ip).await;
+                    } else {
+                        let mut peer = peer.write().await;
+                        if peer.registration.take().is_some() {
+                            peer.socket_addr = addr;
+                            peer.last_reg_time = Instant::now();
+                        }
                     }
                     let mut msg_out = RendezvousMessage::new();
                     msg_out.set_register_pk_response(RegisterPkResponse {
@@ -605,8 +623,10 @@ impl RendezvousServer {
                     if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
                         let mut msg_out = RendezvousMessage::new();
                         msg_out.set_request_relay(relay_request_for_peer(rf, addr));
-                        let peer_addr = peer.read().await.socket_addr;
-                        self.tx.send(Data::Msg(msg_out.into(), peer_addr)).ok();
+                        let peer = peer.read().await;
+                        if peer.last_reg_time.elapsed().as_millis() < REG_TIMEOUT as u128 {
+                            allow_err!(self.forward_to_peer(msg_out, peer.route()));
+                        }
                     }
                     return true;
                 }
@@ -688,7 +708,7 @@ impl RendezvousServer {
             } else {
                 ip.to_string() != old.info.ip
             } && !ip.is_loopback();
-            let request_pk = old.pk.is_empty() || ip_change;
+            let request_pk = old.pk.is_empty() || ip_change || old.registration.is_some();
             if !request_pk {
                 old.socket_addr = socket_addr;
                 old.last_reg_time = Instant::now();
@@ -790,7 +810,7 @@ impl RendezvousServer {
         ph: PunchHoleRequest,
         key: &str,
         ws: bool,
-    ) -> ResultType<(RendezvousMessage, Option<SocketAddr>)> {
+    ) -> ResultType<(RendezvousMessage, Option<PeerRoute>)> {
         let mut ph = ph;
         if !key.is_empty() && ph.licence_key != key {
             log::warn!("Authentication failed from {} for peer {} - invalid key", addr, ph.id);
@@ -808,9 +828,9 @@ impl RendezvousServer {
         // because punch hole won't work if in the same intranet,
         // all routers will drop such self-connections.
         if let Some(peer) = self.pm.get(&id).await {
-            let (elapsed, peer_addr) = {
+            let (elapsed, peer_addr, route) = {
                 let r = peer.read().await;
-                (r.last_reg_time.elapsed().as_millis() as i64, r.socket_addr)
+                (r.last_reg_time.elapsed().as_millis() as i64, r.socket_addr, r.route())
             };
             if elapsed >= REG_TIMEOUT {
                 let mut msg_out = RendezvousMessage::new();
@@ -875,7 +895,7 @@ impl RendezvousServer {
                     ..Default::default()
                 });
             }
-            Ok((msg_out, Some(peer_addr)))
+            Ok((msg_out, Some(route)))
         } else {
             let mut msg_out = RendezvousMessage::new();
             msg_out.set_punch_hole_response(PunchHoleResponse {
@@ -928,7 +948,11 @@ impl RendezvousServer {
         if let Some(sink) = sink.as_mut() {
             if let Ok(bytes) = msg.write_to_bytes() {
                 match sink {
-                    Sink::TcpStream(s) => {
+                    Sink::TcpStream(s, cipher) => {
+                        let bytes = match cipher {
+                            Some(cipher) => cipher.enc(&bytes),
+                            None => bytes,
+                        };
                         allow_err!(s.send(Bytes::from(bytes)).await);
                     }
                     Sink::Ws(ws) => {
@@ -959,8 +983,8 @@ impl RendezvousServer {
         ws: bool,
     ) -> ResultType<()> {
         let (msg, to_addr) = self.handle_punch_hole_request(addr, ph, key, ws).await?;
-        if let Some(addr) = to_addr {
-            self.tx.send(Data::Msg(msg.into(), addr))?;
+        if let Some(route) = to_addr {
+            self.forward_to_peer(msg, route)?;
         } else {
             self.send_to_tcp_sync(msg, addr).await?;
         }
@@ -975,14 +999,7 @@ impl RendezvousServer {
         key: &str,
     ) -> ResultType<()> {
         let (msg, to_addr) = self.handle_punch_hole_request(addr, ph, key, false).await?;
-        self.tx.send(Data::Msg(
-            msg.into(),
-            match to_addr {
-                Some(addr) => addr,
-                None => addr,
-            },
-        ))?;
-        Ok(())
+        self.forward_to_peer(msg, to_addr.unwrap_or(PeerRoute::Udp(addr)))
     }
 
     async fn check_ip_blocker(&self, ip: &str, id: &str) -> bool {
@@ -1308,10 +1325,37 @@ impl RendezvousServer {
         } else {
             let mut framed = Framed::new(stream, BytesCodec::new());
             framed.codec_mut().set_max_packet_length(*MAX_MESSAGE);
+            let (mut cipher, mut pending) = if self.inner.tcp_registration {
+                let Some(sk) = self.inner.sk.as_ref() else {
+                    bail!("Missing TCP signing key");
+                };
+                tcp_registration::negotiate(&mut framed, sk).await?
+            } else {
+                (None, None)
+            };
+            if let (Some(crypto), Some(first)) = (&cipher, &pending) {
+                let message = RendezvousMessage::parse_from_bytes(first)?;
+                if let Some(rendezvous_message::Union::RegisterPk(rk)) = message.union {
+                    return self.serve_registration(framed, crypto.clone(), addr, rk).await;
+                }
+            }
+            // Also support the original short-lived controller and NAT connections.
             let (a, mut b) = framed.split();
-            sink = Some(Sink::TcpStream(a));
-            while let Ok(Some(Ok(bytes))) = timeout(30_000, b.next()).await {
-                if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
+            sink = Some(Sink::TcpStream(a, cipher.clone()));
+            loop {
+                let bytes = if let Some(first) = pending.take() {
+                    first
+                } else if let Ok(Some(Ok(mut bytes))) = timeout(30_000, b.next()).await {
+                    if let Some(rx) = &mut cipher {
+                        if rx.dec(&mut bytes).is_err() {
+                            break;
+                        }
+                    }
+                    bytes
+                } else {
+                    break;
+                };
+                if !self.handle_tcp(&bytes, &mut sink, addr, key, false).await {
                     break;
                 }
             }
@@ -1332,7 +1376,7 @@ impl RendezvousServer {
                 Some(peer) => {
                     let pk = peer.read().await.pk.clone();
                     sign::sign(
-                        &hbb_common::message_proto::IdPk {
+                        &hbb_common::rendezvous_proto::IdPk {
                             id,
                             pk,
                             ..Default::default()

@@ -4,7 +4,7 @@ use hbb_common::{
     bytes::Bytes,
     log,
     rendezvous_proto::*,
-    tokio::sync::{Mutex, RwLock},
+    tokio::sync::{mpsc, Mutex, RwLock},
     ResultType,
 };
 use serde_derive::{Deserialize, Serialize};
@@ -32,7 +32,15 @@ pub(crate) struct PeerInfo {
     pub(crate) ip: String,
 }
 
+pub(crate) type RegistrationTx = mpsc::Sender<Box<RendezvousMessage>>;
+
+pub(crate) enum PeerRoute {
+    Udp(SocketAddr),
+    Tcp(RegistrationTx),
+}
+
 pub(crate) struct Peer {
+    pub(crate) registration: Option<RegistrationTx>,
     pub(crate) socket_addr: SocketAddr,
     pub(crate) last_reg_time: Instant,
     pub(crate) guid: Vec<u8>,
@@ -47,6 +55,7 @@ pub(crate) struct Peer {
 impl Default for Peer {
     fn default() -> Self {
         Self {
+            registration: None,
             socket_addr: "0.0.0.0:0".parse().unwrap(),
             last_reg_time: get_expired_time(),
             guid: Vec::new(),
@@ -56,6 +65,17 @@ impl Default for Peer {
             // user: None,
             // disabled: false,
             reg_pk: (0, get_expired_time()),
+        }
+    }
+}
+
+impl Peer {
+    // Snapshot the transport and endpoint together. A dead TCP registration
+    // must never turn its ephemeral source port into a UDP destination.
+    pub(crate) fn route(&self) -> PeerRoute {
+        match &self.registration {
+            Some(tx) => PeerRoute::Tcp(tx.clone()),
+            None => PeerRoute::Udp(self.socket_addr),
         }
     }
 }
@@ -84,10 +104,14 @@ impl PeerMap {
             }
             db
         });
+        Self::open(&db).await
+    }
+
+    pub(crate) async fn open(db: &str) -> ResultType<Self> {
         log::info!("DB_URL={}", db);
         let pm = Self {
             map: Default::default(),
-            db: database::Database::new(&db).await?,
+            db: database::Database::new(db).await?,
         };
         Ok(pm)
     }
@@ -105,6 +129,7 @@ impl PeerMap {
         log::info!("update_pk {} {:?} {:?} {:?}", id, addr, uuid, pk);
         let (info_str, guid) = {
             let mut w = peer.write().await;
+            w.registration = None;
             w.socket_addr = addr;
             w.uuid = uuid.clone();
             w.pk = pk.clone();
@@ -151,8 +176,8 @@ impl PeerMap {
                 ..Default::default()
             };
             let peer = Arc::new(RwLock::new(peer));
-            self.map.write().await.insert(id.to_owned(), peer.clone());
-            return Some(peer);
+            let mut map = self.map.write().await;
+            return Some(map.entry(id.to_owned()).or_insert(peer).clone());
         }
         None
     }
