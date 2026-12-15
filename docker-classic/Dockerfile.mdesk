@@ -1,0 +1,11 @@
+# Build context: the verified Linux package for this architecture, never a data directory.
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates libgcc-s1 libsodium23 libssl3 \
+    && rm -rf /var/lib/apt/lists/*
+COPY hbbs hbbr /usr/bin/
+COPY SOURCE.txt LICENSE DEPENDENCIES.txt SHA256SUMS /usr/share/doc/mdesk-server/
+RUN hbbs --version && hbbr --version
+WORKDIR /root
+ENV HOME=/root
+CMD ["hbbs"]

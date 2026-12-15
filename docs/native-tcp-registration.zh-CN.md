@@ -26,7 +26,26 @@ arch=amd64
 )
 ```
 
-确认 `SOURCE.txt` 指向预期提交。归档包含 Ubuntu 22.04 上构建的 GNU/Linux 动态链接程序。核对 CPU 架构、glibc 和 `DEPENDENCIES.txt` 所列动态库，在 `mdesk-check` 内运行 `./hbbs --version` 和 `./hbbr --version`。Docker 用户请在目标镜像内完成兼容性检查，Alpine 等 musl 环境不能假定兼容。工作流不发布容器镜像。
+确认 `SOURCE.txt` 指向预期提交。归档包含 Ubuntu 22.04 上构建的 GNU/Linux 动态链接程序。核对 CPU 架构、glibc 和 `DEPENDENCIES.txt` 所列动态库，在 `mdesk-check` 内运行 `./hbbs --version` 和 `./hbbr --version`。Docker 用户请在目标镜像内完成兼容性检查，Alpine 等 musl 环境不能假定兼容。工作流另行生成离线 Docker 镜像包，不推送到镜像仓库。
+
+## Docker 经典部署
+
+如果当前容器分别以 `hbbs` 和 `hbbr` 为命令，并把原数据目录挂载至 `/root`，可使用同架构的 `mdesk-docker-linux-*` 产物。镜像使用 Debian 运行库，保留经典版工作目录和程序路径，不含任何设备数据库或私钥。它不适用于直接替换 S6 一体容器、面板专用镜像或其他启动脚本。先核对实际部署方式。
+
+解压外部 ZIP，在单独的测试主机运行以下命令。加载的镜像使用提交和架构专属标签，不覆盖原版标签。
+
+```sh
+(
+  set -eu
+  sha256sum -c SHA256SUMS
+  docker load -i "$(awk 'NR == 1 {print $2}' SHA256SUMS)"
+  image=$(cat IMAGE.txt)
+  docker image inspect "$image" --format '{{.Architecture}} {{.Config.WorkingDir}}'
+  docker run --rm --network none --read-only --cap-drop ALL "$image" hbbs --version
+)
+```
+
+在经过备份的测试部署中，只将 `hbbs` 服务的镜像标签设为 `IMAGE.txt` 的值，保留原命令、端口、数据卷和权限。不要让两个运行中的实例共用同一个 SQLite 文件。回滚用原镜像标签。
 
 ## 试运行和验证
 
