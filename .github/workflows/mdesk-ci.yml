@@ -101,12 +101,8 @@ jobs:
           docker logs "$cid" 2>&1 | grep -F 'Native TCP registration enabled for enrolled devices' >/dev/null
           docker logs "$cid" 2>&1 | grep -F 'Listening on tcp/udp' >/dev/null
           docker rm -f "$cid" >/dev/null
-          cid=$(docker run -d --network none --read-only --cap-drop ALL \
-            --security-opt no-new-privileges --tmpfs /root:rw,nosuid,noexec,size=32m \
-            -e TCP_REGISTRATION=Y -e MDESK_SIGNED_ENROLLMENT=Y "$image" hbbs -b 127.0.0.1 -k -)
-          sleep 4
-          test "$(docker inspect "$cid" --format '{{.State.Running}}')" = true
-          docker logs "$cid" 2>&1 | grep -F 'MDesk 1.0 signed TCP enrollment enabled' >/dev/null
+          trap - EXIT
+          bash tests/docker/signed_registration.sh "$image"
           mkdir image
           docker save "$image" | gzip -1 > "image/mdesk-server-$ARCH.docker.tar.gz"
           printf '%s\n' "$image" > image/IMAGE.txt

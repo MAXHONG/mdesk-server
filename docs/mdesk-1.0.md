@@ -14,17 +14,35 @@
 
 ## 本地验证
 
-在独立空目录放入编译出的 hbbs 和 hbbr。示例仅监听回环地址。先启动 ID 服务，确认它生成了自己的密钥，再从第二个终端启动中继。
+用本机 Docker 引擎和对应架构的 Actions 镜像测试。不要把 Docker 上下文指到现有服务器。检查 23116 和 23117 空闲后，通过 Bash 从解压后的镜像目录运行下方命令。端口只发布到宿主机的回环地址，容器使用临时内存盘。原版 hbbr 把直接来自自身回环地址的原生 TCP 连接交给管理接口，测试客户端要从容器外连接。不要使用 host 网络。
 
-```sh
-TCP_REGISTRATION=Y MDESK_SIGNED_ENROLLMENT=Y ./hbbs -b 127.0.0.1 -p 23116 -r 127.0.0.1:23117 -k -
+```bash
+set -euo pipefail
+sha256sum -c SHA256SUMS  # macOS 可使用 shasum -a 256 -c SHA256SUMS
+image=$(cat IMAGE.txt)
+docker load --input "$(awk '{print $2}' SHA256SUMS)"
+opts=(--pull never -d --read-only --cap-drop ALL --security-opt no-new-privileges
+      --tmpfs /root:rw,nosuid,noexec,size=32m)
+id=$(docker run "${opts[@]}" -p 127.0.0.1:23116:23116/tcp \
+  -e TCP_REGISTRATION=Y -e MDESK_SIGNED_ENROLLMENT=Y \
+  "$image" hbbs -b 0.0.0.0 -p 23116 -r 127.0.0.1:23117 -k -)
+trap 'docker rm -f "$id" >/dev/null' EXIT
+for _ in {1..50}; do
+  if docker exec "$id" test -s /root/id_ed25519.pub; then break; fi
+  sleep .2
+done
+key=$(docker exec "$id" cat /root/id_ed25519.pub)
+test -n "$key"
+relay=$(docker run "${opts[@]}" -p 127.0.0.1:23117:23117/tcp \
+  "$image" hbbr -b 0.0.0.0 -p 23117 -k "$key")
+trap 'docker rm -f "$relay" "$id" >/dev/null' EXIT
+printf 'MDesk test public key: %s\n' "$key"
+read -r -p 'Press Enter after testing to remove both containers. '
 ```
 
-```sh
-./hbbr -b 127.0.0.1 -p 23117 -k "$(cat id_ed25519.pub)"
-```
+将示例保存为脚本后在独立 Bash 进程运行。仅在临时 MDesk 测试配置中设置 ID 服务 `127.0.0.1:23116`、中继 `127.0.0.1:23117` 和示例打印的公钥，打开「禁用 UDP」。结束脚本时测试数据、ID 绑定和临时密钥会一并清除。不要向原实例复制或覆盖数据卷、私钥及数据库。
 
-MDesk 1.0 中将 ID 服务设为 `127.0.0.1:23116`，中继设为 `127.0.0.1:23117`，Key 填本目录的 `id_ed25519.pub`，打开「禁用 UDP」。只在隔离实例使用这套配置。停止这两个测试进程即可回退。不要向已有实例复制或覆盖数据卷、私钥及数据库。
+签名模式的内部 UDP 自检期望收到明确的拒绝响应，无须向宿主机发布 UDP 端口。GitHub Actions 在两个架构上用固定版本的客户端签名模块验证首次登记、重连、寻址、双向中继与三个心跳周期。默认不查询上游版本，需主动查询时可为 hbbs 设置 `MDESK_CHECK_UPSTREAM=Y`。安全更新请跟踪两个上游仓库并重新构建。
 
 ## 兼容约定
 
