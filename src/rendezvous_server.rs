@@ -150,6 +150,7 @@ struct Inner {
     local_ip: String,
     sk: Option<sign::SecretKey>,
     tcp_registration: bool,
+    signed_enrollment: bool,
 }
 
 #[derive(Clone)]
@@ -186,12 +187,24 @@ impl RendezvousServer {
     ) -> ResultType<()> {
         let (key, sk) = Self::get_server_sk(key)?;
         let tcp_registration = get_arg("TCP_REGISTRATION").eq_ignore_ascii_case("Y");
+        let signed_enrollment = match get_arg("MDESK_SIGNED_ENROLLMENT").to_ascii_uppercase().as_str() {
+            "Y" => true,
+            "N" | "" => false,
+            _ => bail!("MDESK_SIGNED_ENROLLMENT must be Y or N"),
+        };
+        if signed_enrollment && !tcp_registration {
+            bail!("MDESK_SIGNED_ENROLLMENT requires TCP_REGISTRATION=Y");
+        }
         if tcp_registration && (sk.is_none() || key.is_empty()) {
             bail!("TCP_REGISTRATION requires a signing key and key enforcement");
         }
         if tcp_registration {
             sodiumoxide::init().map_err(|_| hbb_common::anyhow::anyhow!("sodium init failed"))?;
-            log::info!("Native TCP registration enabled for enrolled devices");
+            if signed_enrollment {
+                log::info!("MDesk 1.0 signed TCP enrollment enabled, UDP registration disabled");
+            } else {
+                log::info!("Native TCP registration enabled for enrolled devices");
+            }
         }
         let nat_port = port - 1;
         let ws_port = port + 2;
@@ -229,6 +242,7 @@ impl RendezvousServer {
                 software_url,
                 sk,
                 tcp_registration,
+                signed_enrollment,
                 mask,
                 local_ip,
             }),
@@ -436,6 +450,9 @@ impl RendezvousServer {
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
             match msg_in.union {
                 Some(rendezvous_message::Union::RegisterPeer(rp)) => {
+                    if self.inner.signed_enrollment {
+                        return Ok(());
+                    }
                     // B registered
                     if !rp.id.is_empty() && rp.id.len() <= MAX_PEER_ID_LEN {
                         log::trace!("New peer registered: {:?} {:?}", &rp.id, &addr);
@@ -452,6 +469,9 @@ impl RendezvousServer {
                     }
                 }
                 Some(rendezvous_message::Union::RegisterPk(rk)) => {
+                    if self.inner.signed_enrollment {
+                        return send_rk_res(socket, addr, register_pk_response::Result::NOT_SUPPORT).await;
+                    }
                     if rk.uuid.is_empty() || rk.pk.is_empty() {
                         return Ok(());
                     }
@@ -1329,7 +1349,7 @@ impl RendezvousServer {
                 let Some(sk) = self.inner.sk.as_ref() else {
                     bail!("Missing TCP signing key");
                 };
-                tcp_registration::negotiate(&mut framed, sk).await?
+                tcp_registration::negotiate(&mut framed, sk, self.inner.signed_enrollment).await?
             } else {
                 (None, None)
             };

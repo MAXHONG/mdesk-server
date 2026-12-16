@@ -2,7 +2,7 @@ name: Test and build mdesk-server
 
 on:
   push:
-    branches: [feature/native-tcp-registration]
+    branches: [feature/native-tcp-registration, feature/mdesk-1.0]
   workflow_dispatch:
 
 permissions:
@@ -57,7 +57,7 @@ jobs:
         run: |
           mkdir package dist
           install -m 755 target/release/{hbbs,hbbr} package/
-          cp LICENSE package/
+          cp LICENSE docs/mdesk-1.0.md package/
           printf '%s/tree/%s\n' "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA" > package/SOURCE.txt
           (
             cd package
@@ -100,10 +100,17 @@ jobs:
           test "$(docker inspect "$cid" --format '{{.State.Running}}')" = true
           docker logs "$cid" 2>&1 | grep -F 'Native TCP registration enabled for enrolled devices' >/dev/null
           docker logs "$cid" 2>&1 | grep -F 'Listening on tcp/udp' >/dev/null
+          docker rm -f "$cid" >/dev/null
+          cid=$(docker run -d --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --tmpfs /root:rw,nosuid,noexec,size=32m \
+            -e TCP_REGISTRATION=Y -e MDESK_SIGNED_ENROLLMENT=Y "$image" hbbs -b 127.0.0.1 -k -)
+          sleep 4
+          test "$(docker inspect "$cid" --format '{{.State.Running}}')" = true
+          docker logs "$cid" 2>&1 | grep -F 'MDesk 1.0 signed TCP enrollment enabled' >/dev/null
           mkdir image
           docker save "$image" | gzip -1 > "image/mdesk-server-$ARCH.docker.tar.gz"
           printf '%s\n' "$image" > image/IMAGE.txt
-          cp package/{LICENSE,SOURCE.txt} image/
+          cp package/{LICENSE,SOURCE.txt,mdesk-1.0.md} image/
           cd image
           sha256sum *.docker.tar.gz | tee SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
 

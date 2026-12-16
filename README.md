@@ -1,3 +1,7 @@
+# MDesk Server 1.0 preview
+
+An independent AGPL-3.0 fork of RustDesk Server. See [MDesk registration modes, testing and source](docs/mdesk-1.0.md). The upstream documentation follows.
+
 # RustDesk Server Program
 
 [![build](https://github.com/rustdesk/rustdesk-server/actions/workflows/build.yaml/badge.svg)](https://github.com/rustdesk/rustdesk-server/actions/workflows/build.yaml)

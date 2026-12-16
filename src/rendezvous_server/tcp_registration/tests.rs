@@ -44,6 +44,7 @@ async fn server(
             local_ip: String::new(),
             sk: Some(secret),
             tcp_registration: enabled,
+            signed_enrollment: false,
         }),
     };
     (server, public, dir, rx)
@@ -68,7 +69,7 @@ async fn recv(client: &mut FramedStream) -> RendezvousMessage {
 }
 
 // Exercise the client side of the v1 wire protocol independently of negotiate().
-async fn exchange(client: &mut FramedStream, public: &sign::PublicKey) {
+async fn exchange(client: &mut FramedStream, public: &sign::PublicKey) -> (Vec<u8>, [u8; 32], bool) {
     let Some(rendezvous_message::Union::KeyExchange(kx)) = recv(client).await.union else {
         panic!("missing key exchange");
     };
@@ -108,6 +109,9 @@ async fn exchange(client: &mut FramedStream, public: &sign::PublicKey) {
             },
         )
         .unwrap();
+    let signed = matches!(params.special_fields.unknown_fields().get(PROOF_FIELD),
+        Some(hbb_common::protobuf::UnknownValueRef::Varint(1)));
+    (pk, local.0, signed)
 }
 
 async fn register(client: &mut FramedStream, rk: RegisterPk) -> RegistrationResult {
@@ -333,4 +337,108 @@ async fn verified_udp_can_reclaim_route_and_controller_key_is_still_checked() {
     rs.forward_to_peer(RendezvousMessage::new(), p.route())
         .unwrap();
     assert!(matches!(udp.try_recv(), Ok(Data::Msg(_, target)) if target == addr));
+}
+
+fn device_proof(
+    rk: &RegisterPk,
+    secret: &sign::SecretKey,
+    session: &(Vec<u8>, [u8; 32], bool),
+) -> RegisterPk {
+    assert!(session.2);
+    // Independent serialization, as produced by the MDesk client.
+    let mut data = b"MDesk/registration/v1\0".to_vec();
+    for part in [&session.0[..], &session.1[..], rk.id.as_bytes(), &rk.uuid, &rk.pk] {
+        data.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        data.extend_from_slice(part);
+    }
+    let mut record = rk.clone();
+    record.special_fields.mut_unknown_fields().add_length_delimited(
+        51001, sign::sign_detached(&data, secret).to_bytes().to_vec(),
+    );
+    record
+}
+
+#[tokio::test]
+async fn signed_first_enrollment_reconnect_and_ownership() {
+    let (mut rs, public, _dir, _rx) = server(true).await;
+    Arc::make_mut(&mut rs.inner).signed_enrollment = true;
+    let (pk, sk) = sign::gen_keypair();
+    let mut device = enrollment();
+    device.id = "1234500001".into();
+    device.pk = pk.0.to_vec().into();
+    assert!(rs.pm.db.get_peer(&device.id).await.unwrap().is_none());
+    let (mut first, task) = connect(&rs).await;
+    let binding = exchange(&mut first, &public).await;
+    let signed = device_proof(&device, &sk, &binding);
+    assert_eq!(register(&mut first, signed.clone()).await, RegistrationResult::OK);
+    let stored = rs.pm.db.get_peer(&device.id).await.unwrap().unwrap();
+    assert_eq!(stored.pk, device.pk);
+    drop(first);
+    task.await.unwrap().unwrap();
+
+    // A captured proof cannot be used in a different session.
+    let (mut next, task) = connect(&rs).await;
+    let _ = exchange(&mut next, &public).await;
+    assert_eq!(register(&mut next, signed).await, RegistrationResult::NOT_DEPLOYED);
+    assert!(task.await.unwrap().is_err());
+
+    let (mut next, task) = connect(&rs).await;
+    let session = exchange(&mut next, &public).await;
+    let (other_pk, other_sk) = sign::gen_keypair();
+    let mut other = device.clone();
+    other.pk = other_pk.0.to_vec().into();
+    let claim = device_proof(&other, &other_sk, &session);
+    assert_eq!(register(&mut next, claim).await, RegistrationResult::NOT_DEPLOYED);
+    task.await.unwrap().unwrap();
+
+    let (mut next, task) = connect(&rs).await;
+    let session = exchange(&mut next, &public).await;
+    assert_eq!(register(&mut next, device_proof(&device, &sk, &session)).await,
+        RegistrationResult::OK);
+    assert_eq!(rs.pm.db.get_peer(&device.id).await.unwrap().unwrap().guid, stored.guid);
+    drop(next);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn signed_mode_rejects_unsigned_udp_and_modified_claims() {
+    let (mut rs, public, _dir, _rx) = server(true).await;
+    Arc::make_mut(&mut rs.inner).signed_enrollment = true;
+    let (pk, sk) = sign::gen_keypair();
+    let mut device = enrollment();
+    device.id = "1234500002".into();
+    device.pk = pk.0.to_vec().into();
+    let mut udp = FramedSocket::new("127.0.0.1:0").await.unwrap();
+    let dest = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut req = RendezvousMessage::new();
+    req.set_register_pk(device.clone());
+    rs.handle_udp(&BytesMut::from(&req.write_to_bytes().unwrap()[..]),
+        dest.local_addr().unwrap(), &mut udp, "test-key").await.unwrap();
+    for modified in [false, true] {
+        let (mut client, task) = connect(&rs).await;
+        let binding = exchange(&mut client, &public).await;
+        let record = if modified {
+            let mut record = device_proof(&device, &sk, &binding);
+            record.uuid = Bytes::from_static(b"other");
+            record
+        } else {
+            device.clone()
+        };
+        assert_eq!(register(&mut client, record).await, RegistrationResult::NOT_DEPLOYED);
+        assert!(task.await.unwrap().is_err());
+    }
+    assert!(rs.pm.db.get_peer(&device.id).await.unwrap().is_none());
+    assert!(rs.pm.get_in_memory(&device.id).await.is_none());
+}
+
+#[tokio::test]
+async fn compatible_mode_never_advertises_first_enrollment() {
+    let (rs, public, _dir, _rx) = server(true).await;
+    let (mut client, task) = connect(&rs).await;
+    assert!(!exchange(&mut client, &public).await.2);
+    let mut device = enrollment();
+    device.id = "1234500003".into();
+    assert_eq!(register(&mut client, device.clone()).await, RegistrationResult::NOT_DEPLOYED);
+    task.await.unwrap().unwrap();
+    assert!(rs.pm.db.get_peer(&device.id).await.unwrap().is_none());
 }
